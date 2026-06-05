@@ -11,7 +11,7 @@
 
 **Advanced Linux Port Manager**
 
-![Version](https://img.shields.io/badge/version-2.0.0-blue?style=flat-square)
+![Version](https://img.shields.io/badge/version-3.0.0-blue?style=flat-square)
 ![Shell](https://img.shields.io/badge/shell-bash-green?style=flat-square&logo=gnubash)
 ![Platform](https://img.shields.io/badge/platform-Linux-orange?style=flat-square&logo=linux)
 ![License](https://img.shields.io/badge/license-MIT-purple?style=flat-square)
@@ -56,6 +56,11 @@ Now you're stuck running multiple commands just to figure out what's on that por
 | 16 | **Protocol filter** | Inspect TCP and UDP separately |
 | 17 | **Batch kill** | Kill all ports listed in a text file in one command |
 | 18 | **Shell completion** | Full tab-completion for `bash` and `zsh` |
+| 19 | **Dry-run mode** | Preview every kill before it happens — nothing executes |
+| 20 | **Find free port** | Find the next available port from a starting number |
+| 21 | **Remote host check** | Inspect & kill ports on a remote server via SSH |
+| 22 | **SSL/TLS check** | Certificate validity, expiry, cipher, self-signed detection |
+| 23 | **Connection Geo/Whois** | See who's connected, from which country, flag Tor/VPN/Cloud |
 
 ---
 
@@ -513,6 +518,139 @@ Output example:
 ```
 
 This helps you understand why a "free" port might still be unreachable from outside.
+
+---
+
+## Dry-run Mode
+
+Add `--dry-run` (or `-n`) before **any destructive command** to preview what would happen without touching a single process:
+
+```bash
+# See what would be killed — nothing actually runs
+portman --dry-run -k 8080
+
+# Preview a batch kill before executing it
+portman --dry-run -B ports.txt
+
+# Preview a remote kill
+portman --dry-run -rh ubuntu@10.0.0.5 8080
+```
+
+Output:
+```
+  [DRY-RUN] Would send SIGTERM → 'node' (PID 9812) on port 8080
+  [DRY-RUN]   CPU: 15.3%  |  RAM: 89.4 MB  |  Binary: /usr/bin/node
+```
+
+---
+
+## Find Next Free Port
+
+```bash
+# Find first free port starting from 8000
+portman --find-free 8000
+
+# Search up to 200 ports ahead
+portman --find-free 8000 200
+```
+
+Output:
+```
+  Finding free port from 8000 (scanning up to 100 ports)...
+
+  8000  busy ← node
+  8001  busy ← python3
+  8002  busy ← ruby
+  ✓ First free port: 8003
+
+  Use it:
+  export PORT=8003
+  your-server --port 8003
+```
+
+---
+
+## Remote Host Check (SSH)
+
+Inspect and manage ports on a remote server without logging in manually:
+
+```bash
+# Check port 8080 on a remote host
+portman -rh ubuntu@10.0.0.5 8080
+
+# Check with a full domain
+portman -rh deploy@myserver.com 3000
+```
+
+Requirements: **SSH key-based auth** must be set up (`ssh-copy-id user@host`).
+
+portman SSH-es in, runs `ss` + `lsof` remotely, displays the result, then offers to kill the process — all without needing portman installed on the remote server.
+
+---
+
+## SSL/TLS Certificate Check
+
+```bash
+# Check certificate on a domain
+portman --ssl example.com 443
+
+# Check a local HTTPS server
+portman --ssl localhost 8443
+
+# Check after inspecting a port (press [s] in interactive menu)
+portman 443
+```
+
+Output:
+```
+  Subject:           CN=example.com
+  Issuer:            C=US, O=Let's Encrypt, CN=R3
+  Self-signed:       No
+  SANs:              DNS:example.com  DNS:www.example.com
+  Valid from:        Mar 12 00:00:00 2025 GMT
+  Expires:           Jun 10 23:59:59 2025 GMT  (5 days)
+  TLS version:       TLSv1.3
+  Cipher:            TLS_AES_256_GCM_SHA384
+  SHA256:            AA:BB:CC:...
+
+  ⚠ Expires in 5 days — plan renewal
+```
+
+Color coding:
+- **Green** — valid, 30+ days remaining
+- **Yellow** — expires within 30 days
+- **Red** — expires within 14 days or already expired
+
+---
+
+## Connection Geo / Whois
+
+See who is actively connected to your port, their country, org, and whether they look suspicious:
+
+```bash
+portman --geo 80
+portman --geo 443
+```
+
+Output:
+```
+  REMOTE IP            LOCAL              COUNTRY          ORG / ASN                    FLAGS
+  ─────────────────────────────────────────────────────────────────────────────────────────
+  185.220.101.42       0.0.0.0:80         Germany          AS396507 Tor Project          ⚠ Tor
+  104.16.132.229       0.0.0.0:80         United States    AS13335 Cloudflare Inc.       Cloud
+  203.0.113.5          0.0.0.0:80         Japan            AS7500 SOFTBANK               
+  192.168.1.10         0.0.0.0:80         localhost        (loopback)
+
+  Total unique IPs: 4
+```
+
+Flags:
+- `⚠ Tor` — IP matches a known Tor exit node ASN
+- `VPN` — IP belongs to a VPN/proxy provider
+- `Cloud` — IP from a cloud/hosting provider (AWS, Cloudflare, etc.)
+- `Private` — RFC-1918 private IP range
+
+Uses [ip-api.com](http://ip-api.com) (free, no API key) with a `whois` fallback if offline.
 
 ---
 

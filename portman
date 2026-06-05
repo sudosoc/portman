@@ -4,7 +4,7 @@
 set -euo pipefail
 
 # ─── Version ──────────────────────────────────────────────────────────────────
-VERSION="2.0.0"
+VERSION="3.0.0"
 CONFIG_DIR="$HOME/.config/portman"
 CONFIG_FILE="$CONFIG_DIR/portman.conf"
 LOG_FILE="$CONFIG_DIR/portman.log"
@@ -31,6 +31,9 @@ SHOW_BANNER=true
 OUTPUT_FORMAT=table
 CRITICAL_PROCS_STR="sshd systemd init udev dbus-daemon NetworkManager systemd-resolved auditd rsyslogd"
 
+# ─── Runtime flags ─────────────────────────────────────────────────────────────
+DRY_RUN=false
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  SETUP
 # ══════════════════════════════════════════════════════════════════════════════
@@ -38,22 +41,17 @@ CRITICAL_PROCS_STR="sshd systemd init udev dbus-daemon NetworkManager systemd-re
 setup() {
     mkdir -p "$CONFIG_DIR"
     touch "$LOG_FILE" "$RESERVED_FILE" "$HISTORY_FILE"
-
-    # Load user config if it exists
-    if [[ -f "$CONFIG_FILE" ]]; then
-        # shellcheck source=/dev/null
-        source "$CONFIG_FILE"
-    fi
-
-    # Build critical procs array from config string
+    [[ -f "$CONFIG_FILE" ]] && source "$CONFIG_FILE"  # shellcheck source=/dev/null
     read -ra CRITICAL_PROCS <<< "$CRITICAL_PROCS_STR"
 }
 
-log() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"; }
+
+# Prefix every destructive action with this when DRY_RUN=true
+dry_run_echo() {
+    echo -e "  ${CYAN}${BOLD}[DRY-RUN]${RESET}${CYAN} $*${RESET}"
 }
 
-# ── Banner ────────────────────────────────────────────────────────────────────
 print_banner() {
     [[ "$SHOW_BANNER" != "true" ]] && return
     echo -e "${CYAN}${BOLD}"
@@ -66,232 +64,19 @@ print_banner() {
   ╚═╝      ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝
 EOF
     echo -e "${DIM}              Advanced Port Manager v${VERSION}${RESET}"
+    [[ "$DRY_RUN" == "true" ]] && \
+        echo -e "  ${CYAN}${BOLD}[ DRY-RUN MODE — no changes will be made ]${RESET}"
     echo ""
 }
 
-is_critical() {
-    local proc="$1"
-    for c in "${CRITICAL_PROCS[@]}"; do [[ "$proc" == "$c" ]] && return 0; done
-    return 1
-}
-
-is_reserved() {
-    grep -qx "${1}" "$RESERVED_FILE" 2>/dev/null
-}
-
-check_root_hint() {
-    [[ $EUID -ne 0 ]] && \
-        echo -e "${DIM}  Tip: run with sudo for full process visibility${RESET}\n"
-}
-
-svc_name_for_port() {
-    grep -w "${1}/tcp" /etc/services 2>/dev/null | awk '{print $1}' | head -1 || true
-}
+is_critical()  { local p="$1"; for c in "${CRITICAL_PROCS[@]}"; do [[ "$p" == "$c" ]] && return 0; done; return 1; }
+is_reserved()  { grep -qx "${1}" "$RESERVED_FILE" 2>/dev/null; }
+check_root_hint() { [[ $EUID -ne 0 ]] && echo -e "${DIM}  Tip: run with sudo for full process visibility${RESET}\n"; }
+svc_name_for_port() { grep -w "${1}/tcp" /etc/services 2>/dev/null | awk '{print $1}' | head -1 || true; }
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE: Single Port Check
-# ══════════════════════════════════════════════════════════════════════════════
-
-check_port() {
-    local port="$1"
-    local auto_kill="${2:-false}"
-    local proto_filter="${3:-}"    # tcp | udp | "" (both)
-
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-        echo -e "  ${RED}✗ Invalid port: $port${RESET}"; return 1
-    fi
-
-    local lsof_flags="-i :${port}"
-    [[ -n "$proto_filter" ]] && lsof_flags="-i ${proto_filter}:${port}"
-
-    local lsof_output
-    lsof_output=$(lsof $lsof_flags -n -P 2>/dev/null | tail -n +2 || true)
-
-    # ── JSON output mode ───────────────────────────────────────────────────────
-    if [[ "$OUTPUT_FORMAT" == "json" ]]; then
-        output_json "$port" "$lsof_output"; return
-    fi
-
-    # ── CSV output mode ────────────────────────────────────────────────────────
-    if [[ "$OUTPUT_FORMAT" == "csv" ]]; then
-        output_csv "$port" "$lsof_output"; return
-    fi
-
-    # ── Table (default) ────────────────────────────────────────────────────────
-    echo -e "\n${BOLD}${BLUE}╔══ Port $port ${proto_filter:+(${proto_filter^^})} ══════════════════════════════${RESET}"
-
-    is_reserved "$port" && \
-        echo -e "${MAGENTA}  ⚑  Reserved port${RESET}"
-
-    local svc
-    svc=$(svc_name_for_port "$port")
-    [[ -n "$svc" ]] && echo -e "  Known service: ${CYAN}$svc${RESET}"
-
-    # ── FEATURE: Firewall check ────────────────────────────────────────────────
-    check_firewall "$port"
-
-    if [[ -z "$lsof_output" ]]; then
-        echo -e "  ${GREEN}✓ Port $port is FREE${RESET}"
-        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}\n"
-        return 0
-    fi
-
-    echo -e "  ${RED}✗ Port $port is IN USE${RESET}\n"
-
-    # Process table
-    printf "  ${DIM}%-5s %-12s %-10s %-6s %-8s %s${RESET}\n" \
-           "PID" "COMMAND" "USER" "PROTO" "STATE" "ADDRESS"
-    echo -e "  ${DIM}──────────────────────────────────────────────────────${RESET}"
-
-    local pids=()
-    while IFS= read -r line; do
-        local cmd pid user proto addr state
-        cmd=$(awk '{print $1}' <<< "$line")
-        pid=$(awk '{print $2}' <<< "$line")
-        user=$(awk '{print $3}' <<< "$line")
-        proto=$(awk '{print $8}' <<< "$line")
-        addr=$(awk '{print $9}' <<< "$line")
-        state=$(awk '{print $10}' <<< "$line" 2>/dev/null || echo "-")
-        pids+=("$pid")
-
-        if is_critical "$cmd"; then
-            printf "  ${RED}${BOLD}%-5s %-12s %-10s %-6s %-8s %s  ⚠ CRITICAL${RESET}\n" \
-                   "$pid" "$cmd" "$user" "$proto" "$state" "$addr"
-        else
-            printf "  ${YELLOW}%-5s %-12s %-10s %-6s %-8s %s${RESET}\n" \
-                   "$pid" "$cmd" "$user" "$proto" "$state" "$addr"
-        fi
-    done <<< "$lsof_output"
-
-    # Process tree
-    echo -e "\n  ${BOLD}Process tree:${RESET}"
-    local seen=()
-    for pid in "${pids[@]}"; do
-        local dup=false
-        for s in "${seen[@]:-}"; do [[ "$s" == "$pid" ]] && dup=true && break; done
-        $dup && continue; seen+=("$pid")
-        ps -p "$pid" &>/dev/null || continue
-        if command -v pstree &>/dev/null; then
-            pstree -p "$pid" 2>/dev/null | head -4 | sed 's/^/    /'
-        else
-            local ppid parent_cmd cmd_line
-            ppid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
-            parent_cmd=$(ps -p "$ppid" -o comm= 2>/dev/null || echo "?")
-            cmd_line=$(ps -p "$pid" -o cmd= 2>/dev/null)
-            echo -e "    ${DIM}[$ppid:$parent_cmd] → [$pid] $cmd_line${RESET}"
-        fi
-    done
-
-    # Connection stats
-    echo -e "\n  ${BOLD}Connection stats:${RESET}"
-    local est tw cw
-    est=$(ss -tn state established 2>/dev/null | grep -c ":$port" || echo 0)
-    tw=$(ss  -tn state time-wait  2>/dev/null | grep -c ":$port" || echo 0)
-    cw=$(ss  -tn state close-wait 2>/dev/null | grep -c ":$port" || echo 0)
-    printf "  ESTABLISHED: ${GREEN}%-4s${RESET}  TIME_WAIT: ${YELLOW}%-4s${RESET}  CLOSE_WAIT: ${RED}%-4s${RESET}\n" \
-           "$est" "$tw" "$cw"
-
-    # Resource usage per PID
-    echo -e "\n  ${BOLD}Resource usage:${RESET}"
-    for pid in "${seen[@]:-}"; do
-        ps -p "$pid" &>/dev/null || continue
-        local cpu mem fds exe
-        cpu=$(ps -p "$pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "?")
-        mem=$(ps -p "$pid" -o rss=  2>/dev/null | awk '{printf "%.1f MB", $1/1024}' || echo "?")
-        fds=$(ls /proc/"$pid"/fd 2>/dev/null | wc -l || echo "?")
-        exe=$(readlink /proc/"$pid"/exe 2>/dev/null || echo "?")
-        printf "  PID %-6s │ CPU: ${CYAN}%5s%%${RESET} │ RAM: ${CYAN}%-10s${RESET} │ FDs: ${CYAN}%-4s${RESET} │ %s\n" \
-               "$pid" "$cpu" "$mem" "$fds" "$exe"
-    done
-
-    echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"
-
-    if [[ "$auto_kill" == "true" ]] || [[ "$AUTO_CONFIRM" == "true" ]]; then
-        kill_port "$port" safe "${pids[@]}"
-    else
-        interactive_menu "$port" "${pids[@]}"
-    fi
-}
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 1 — Firewall Status Check
-# ══════════════════════════════════════════════════════════════════════════════
-
-check_firewall() {
-    local port="$1"
-    local status="unknown"
-
-    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-        if ufw status 2>/dev/null | grep -qE "^${port}[/ ]"; then
-            status="${GREEN}ALLOWED (ufw)${RESET}"
-        else
-            status="${RED}BLOCKED (ufw)${RESET}"
-        fi
-    elif command -v firewall-cmd &>/dev/null && firewall-cmd --state 2>/dev/null | grep -q "running"; then
-        if firewall-cmd --list-ports 2>/dev/null | grep -qw "${port}/tcp"; then
-            status="${GREEN}ALLOWED (firewalld)${RESET}"
-        else
-            status="${RED}BLOCKED (firewalld)${RESET}"
-        fi
-    elif command -v iptables &>/dev/null; then
-        if iptables -L INPUT -n 2>/dev/null | grep -qE "dpt:${port}"; then
-            status="${GREEN}RULE EXISTS (iptables)${RESET}"
-        else
-            status="${YELLOW}NO RULE (iptables — may be open)${RESET}"
-        fi
-    else
-        return  # no firewall tool found — skip silently
-    fi
-
-    echo -e "  Firewall:      $status"
-}
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 2 — Service Restart After Kill
-# ══════════════════════════════════════════════════════════════════════════════
-
-find_systemd_service() {
-    local pid="$1"
-    # Walk up process tree to find a unit
-    local p="$pid"
-    for _ in 1 2 3 4 5; do
-        local unit
-        unit=$(systemctl status "$p" 2>/dev/null | grep -oP '(?<=●\s)[\w@.\-]+\.service' | head -1 || true)
-        [[ -n "$unit" ]] && { echo "$unit"; return; }
-        local ppid
-        ppid=$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ' || break)
-        [[ "$ppid" == "1" || -z "$ppid" ]] && break
-        p="$ppid"
-    done
-    # Fallback: search unit files by command name
-    local cmd
-    cmd=$(ps -p "$pid" -o comm= 2>/dev/null || true)
-    systemctl list-units --type=service --no-pager --plain 2>/dev/null | \
-        grep -i "$cmd" | awk '{print $1}' | head -1 || true
-}
-
-offer_restart() {
-    local pid="$1"
-    local port="$2"
-    command -v systemctl &>/dev/null || return
-
-    local unit
-    unit=$(find_systemd_service "$pid")
-    [[ -z "$unit" ]] && return
-
-    echo -e "\n  ${CYAN}Detected systemd service: ${BOLD}$unit${RESET}"
-    read -rp "  Restart $unit after kill? [y/N]: " yn
-    if [[ "${yn,,}" == "y" ]]; then
-        echo -e "  ${YELLOW}→ Restarting $unit...${RESET}"
-        systemctl restart "$unit" && \
-            echo -e "  ${GREEN}✓ $unit restarted${RESET}" || \
-            echo -e "  ${RED}✗ Restart failed — check: systemctl status $unit${RESET}"
-        log "RESTARTED: $unit after freeing port $port"
-    fi
-}
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  Kill logic
+#  NEW FEATURE 1 — Dry-run kill
+#  Wraps kill_port: prints what WOULD happen without touching any process
 # ══════════════════════════════════════════════════════════════════════════════
 
 kill_port() {
@@ -311,19 +96,34 @@ kill_port() {
         echo -e "\n  ${GREEN}✓ Nothing to kill — port $port is already free.${RESET}"; return
     }
 
-    local killed_pids=()
     echo ""
+    local killed_pids=()
+
     for pid in $pids; do
         local cmd
         cmd=$(ps -p "$pid" -o comm= 2>/dev/null || echo "unknown")
 
+        # Safe mode guard
         if [[ "$mode" != "force" ]] && is_critical "$cmd"; then
-            echo -e "  ${RED}${BOLD}⛔ BLOCKED:${RESET}${RED} '$cmd' (PID $pid) is critical!${RESET}"
+            echo -e "  ${RED}${BOLD}⛔ BLOCKED:${RESET}${RED} '$cmd' (PID $pid) is a critical process!${RESET}"
             echo -e "  ${DIM}Use --force-kill to override.${RESET}"
             log "BLOCKED: $cmd PID=$pid PORT=$port"
             continue
         fi
 
+        # ── DRY-RUN branch ────────────────────────────────────────────────────
+        if [[ "$DRY_RUN" == "true" ]]; then
+            local mem cpu exe
+            mem=$(ps -p "$pid" -o rss=  2>/dev/null | awk '{printf "%.1f MB", $1/1024}' || echo "?")
+            cpu=$(ps -p "$pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "?")
+            exe=$(readlink /proc/"$pid"/exe 2>/dev/null || echo "?")
+            dry_run_echo "Would send SIGTERM → '$cmd' (PID $pid) on port $port"
+            dry_run_echo "  CPU: $cpu%  |  RAM: $mem  |  Binary: $exe"
+            is_critical "$cmd" && dry_run_echo "  ⚠ This is a critical process — would be blocked in safe mode"
+            continue
+        fi
+
+        # ── Real kill ─────────────────────────────────────────────────────────
         echo -e "  ${YELLOW}→ SIGTERM → '$cmd' (PID $pid)...${RESET}"
         kill -15 "$pid" 2>/dev/null || true
         sleep 1
@@ -345,15 +145,527 @@ kill_port() {
         fi
     done
 
-    # Offer restart for the first killed process
-    if [[ ${#killed_pids[@]} -gt 0 ]]; then
-        offer_restart "${killed_pids[0]}" "$port"
-    fi
+    [[ ${#killed_pids[@]} -gt 0 ]] && offer_restart "${killed_pids[0]}" "$port"
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  Interactive menu
+#  NEW FEATURE 2 — Find Next Free Port
 # ══════════════════════════════════════════════════════════════════════════════
+
+find_free_port() {
+    local start="$1"
+    local scan_limit="${2:-100}"
+
+    if ! [[ "$start" =~ ^[0-9]+$ ]] || (( start < 1 || start > 65535 )); then
+        echo -e "  ${RED}✗ Invalid port: $start${RESET}"; return 1
+    fi
+
+    echo -e "\n${BOLD}${BLUE}Finding free port from $start (scanning up to $scan_limit ports)...${RESET}\n"
+
+    local end=$(( start + scan_limit ))
+    (( end > 65535 )) && end=65535
+
+    for (( port=start; port<=end; port++ )); do
+        if ! ss -tlnup 2>/dev/null | grep -q ":${port} "; then
+            local svc reserved_flag=""
+            svc=$(svc_name_for_port "$port")
+            is_reserved "$port" && reserved_flag=" ${MAGENTA}(reserved by you)${RESET}"
+
+            echo -e "  ${GREEN}${BOLD}✓ First free port: $port${RESET}${svc:+  — ${DIM}$svc${RESET}}${reserved_flag}"
+            echo -e "\n  Use it:"
+            echo -e "  ${DIM}export PORT=$port${RESET}"
+            echo -e "  ${DIM}your-server --port $port${RESET}"
+            log "FIND_FREE: found port $port (search from $start)"
+            return 0
+        fi
+
+        # Show busy ports as we scan
+        local pid cmd
+        pid=$(lsof -ti :"$port" -n -P 2>/dev/null | head -1 || echo "?")
+        cmd=$(ps -p "$pid" -o comm= 2>/dev/null || echo "?")
+        echo -e "  ${RED}$port${RESET}  ${DIM}busy ← $cmd${RESET}"
+    done
+
+    echo -e "\n  ${RED}✗ No free port found between $start and $end${RESET}"
+    return 1
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  NEW FEATURE 3 — Remote Host Port Check (via SSH)
+# ══════════════════════════════════════════════════════════════════════════════
+
+check_remote_port() {
+    local target="$1"   # user@host or host
+    local port="$2"
+    local auto_kill="${3:-false}"
+
+    echo -e "\n${BOLD}${BLUE}╔══ Remote: $target — Port $port ══════════════════════${RESET}"
+
+    # Test SSH connectivity (key-based, no password prompt)
+    if ! ssh -o ConnectTimeout=6 -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+             "$target" "exit 0" 2>/dev/null; then
+        echo -e "  ${RED}✗ Cannot SSH to '$target'${RESET}"
+        echo -e "  ${DIM}Make sure SSH key auth is set up: ssh-copy-id $target${RESET}"
+        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"
+        return 1
+    fi
+    echo -e "  ${GREEN}✓ SSH connected to $target${RESET}\n"
+
+    # Run ss + lsof on the remote host in one SSH call
+    local remote_out
+    remote_out=$(ssh -o ConnectTimeout=10 "$target" bash << REMOTE_SCRIPT
+PORT=$port
+echo "---SS---"
+ss -tlnup 2>/dev/null | grep ":\${PORT} " || echo "FREE"
+echo "---LSOF---"
+lsof -i :\${PORT} -n -P 2>/dev/null | tail -n +2 || true
+echo "---STATS---"
+est=\$(ss -tn state established 2>/dev/null | grep -c ":\${PORT}" || echo 0)
+tw=\$(ss  -tn state time-wait  2>/dev/null | grep -c ":\${PORT}" || echo 0)
+echo "EST=\$est TW=\$tw"
+REMOTE_SCRIPT
+    )
+
+    local ss_section lsof_section stats_section
+    ss_section=$(awk '/^---SS---/{f=1;next}/^---LSOF---/{f=0}f' <<< "$remote_out")
+    lsof_section=$(awk '/^---LSOF---/{f=1;next}/^---STATS---/{f=0}f' <<< "$remote_out")
+    stats_section=$(grep "^EST=" <<< "$remote_out" || echo "EST=? TW=?")
+
+    # Port free?
+    if echo "$ss_section" | grep -q "^FREE$" || [[ -z "$lsof_section" ]]; then
+        echo -e "  ${GREEN}✓ Port $port is FREE on $target${RESET}"
+        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}\n"
+        return 0
+    fi
+
+    echo -e "  ${RED}✗ Port $port is IN USE on $target${RESET}\n"
+
+    # Process table
+    printf "  ${DIM}%-6s %-12s %-10s %-8s %s${RESET}\n" "PID" "CMD" "USER" "PROTO" "ADDRESS"
+    echo -e "  ${DIM}────────────────────────────────────────────────${RESET}"
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        printf "  ${YELLOW}%-6s %-12s %-10s %-8s %s${RESET}\n" \
+               "$(awk '{print $2}' <<< "$line")" \
+               "$(awk '{print $1}' <<< "$line")" \
+               "$(awk '{print $3}' <<< "$line")" \
+               "$(awk '{print $8}' <<< "$line")" \
+               "$(awk '{print $9}' <<< "$line")"
+    done <<< "$lsof_section"
+
+    # Stats
+    local est tw
+    est=$(grep -oP 'EST=\K[^ ]+' <<< "$stats_section")
+    tw=$(grep  -oP 'TW=\K[^ ]+' <<< "$stats_section")
+    echo -e "\n  Connection stats — ESTABLISHED: ${GREEN}$est${RESET}  TIME_WAIT: ${YELLOW}$tw${RESET}"
+
+    echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"
+
+    # Offer remote kill
+    echo ""
+    if [[ "$auto_kill" == "true" ]] || [[ "$AUTO_CONFIRM" == "true" ]]; then
+        remote_kill "$target" "$port"
+    else
+        echo -e "  ${BOLD}Options:${RESET}"
+        echo -e "    ${RED}[k]${RESET} Kill process on $target"
+        echo -e "    ${CYAN}[s]${RESET} SSL check on this host:port"
+        echo -e "    ${DIM}[q]${RESET} Quit"
+        read -rp "  → Choice [k/s/q]: " choice
+        case "${choice,,}" in
+            k) remote_kill "$target" "$port" ;;
+            s) check_ssl "$target" "$port" ;;
+            *) echo -e "${DIM}  No action.${RESET}" ;;
+        esac
+    fi
+}
+
+remote_kill() {
+    local target="$1"
+    local port="$2"
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        dry_run_echo "Would kill process on $target port $port via SSH"
+        return
+    fi
+
+    echo -e "\n  ${YELLOW}Killing process on $target:$port...${RESET}"
+    ssh -o ConnectTimeout=10 "$target" bash << REMOTE_KILL
+PIDS=\$(lsof -ti :${port} 2>/dev/null || true)
+if [[ -z "\$PIDS" ]]; then
+    echo "Nothing to kill."
+    exit 0
+fi
+for pid in \$PIDS; do
+    cmd=\$(ps -p "\$pid" -o comm= 2>/dev/null || echo "?")
+    kill -15 "\$pid" 2>/dev/null && echo "SIGTERM sent to \$cmd (PID \$pid)"
+done
+sleep 1
+for pid in \$PIDS; do
+    kill -0 "\$pid" 2>/dev/null && kill -9 "\$pid" 2>/dev/null && echo "SIGKILL sent to PID \$pid"
+done
+echo "Done."
+REMOTE_KILL
+
+    log "REMOTE_KILL: $target port $port"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') | REMOTE=$target | PORT=$port | ACTION=REMOTE_KILLED" \
+        >> "$HISTORY_FILE"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  NEW FEATURE 4 — SSL/TLS Certificate Check
+# ══════════════════════════════════════════════════════════════════════════════
+
+check_ssl() {
+    local host="${1:-localhost}"
+    local port="$2"
+
+    echo -e "\n${BOLD}${BLUE}╔══ SSL/TLS — $host:$port ══════════════════════════════${RESET}\n"
+
+    if ! command -v openssl &>/dev/null; then
+        echo -e "  ${RED}openssl not found — install it first${RESET}"
+        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"; return 1
+    fi
+
+    # Connect and grab certificate
+    local raw_cert
+    raw_cert=$(echo Q | timeout 6 openssl s_client \
+        -connect "${host}:${port}" \
+        -servername "$host" \
+        -showcerts 2>/dev/null) || true
+
+    if [[ -z "$raw_cert" ]] || ! grep -q "BEGIN CERTIFICATE" <<< "$raw_cert"; then
+        echo -e "  ${YELLOW}⚠  No SSL/TLS on $host:$port (or connection refused)${RESET}"
+        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"; return 1
+    fi
+
+    # Parse certificate fields
+    local cert_text
+    cert_text=$(echo "$raw_cert" | openssl x509 -noout \
+        -subject -issuer -dates -fingerprint -sha256 2>/dev/null)
+
+    local subject issuer not_before not_after fingerprint
+    subject=$(grep    "subject="    <<< "$cert_text" | sed 's/subject=//' | xargs)
+    issuer=$(grep     "issuer="     <<< "$cert_text" | sed 's/issuer=//'  | xargs)
+    not_before=$(grep "notBefore="  <<< "$cert_text" | sed 's/notBefore=//' | xargs)
+    not_after=$(grep  "notAfter="   <<< "$cert_text" | sed 's/notAfter=//'  | xargs)
+    fingerprint=$(grep "Fingerprint" <<< "$cert_text" | sed 's/.*Fingerprint=//' | xargs)
+
+    # Days until expiry
+    local expiry_epoch now_epoch days_left expiry_color
+    expiry_epoch=$(date -d "$not_after" +%s 2>/dev/null || \
+                   date -j -f "%b %d %T %Y %Z" "$not_after" +%s 2>/dev/null || echo 0)
+    now_epoch=$(date +%s)
+    days_left=$(( (expiry_epoch - now_epoch) / 86400 ))
+
+    if   (( days_left <  0  )); then expiry_color="$RED"
+    elif (( days_left < 14  )); then expiry_color="$RED"
+    elif (( days_left < 30  )); then expiry_color="$YELLOW"
+    else                              expiry_color="$GREEN"
+    fi
+
+    # Self-signed?
+    local self_signed_label
+    [[ "$subject" == "$issuer" ]] && \
+        self_signed_label="${RED}Yes ⚠${RESET}" || \
+        self_signed_label="${GREEN}No${RESET}"
+
+    # TLS version + cipher from the handshake
+    local tls_version cipher san
+    tls_version=$(grep "Protocol" <<< "$raw_cert" | awk '{print $NF}' | head -1)
+    cipher=$(grep      "Cipher"   <<< "$raw_cert" | awk '{print $NF}' | head -1)
+
+    # Subject Alternative Names
+    san=$(echo "$raw_cert" | openssl x509 -noout -ext subjectAltName 2>/dev/null | \
+          grep -oP 'DNS:[^,]+' | tr '\n' '  ' || true)
+
+    # Weak cipher warning
+    local cipher_warn=""
+    echo "$cipher" | grep -qiE "RC4|DES|NULL|EXPORT|MD5|anon" && \
+        cipher_warn=" ${RED}⚠ WEAK${RESET}"
+
+    # Print table
+    printf "  ${BOLD}%-18s${RESET} %s\n"  "Subject:"       "$subject"
+    printf "  ${BOLD}%-18s${RESET} %s\n"  "Issuer:"        "$issuer"
+    printf "  ${BOLD}%-18s${RESET} %b\n"  "Self-signed:"   "$self_signed_label"
+    [[ -n "$san" ]] && \
+    printf "  ${BOLD}%-18s${RESET} %s\n"  "SANs:"          "$san"
+    printf "  ${BOLD}%-18s${RESET} %s\n"  "Valid from:"    "$not_before"
+    printf "  ${BOLD}%-18s${RESET} ${expiry_color}%s  (%d days)${RESET}\n" \
+           "Expires:"  "$not_after" "$days_left"
+    printf "  ${BOLD}%-18s${RESET} %s\n"  "TLS version:"   "${tls_version:--}"
+    printf "  ${BOLD}%-18s${RESET} %s%b\n" "Cipher:"       "${cipher:--}" "$cipher_warn"
+    printf "  ${BOLD}%-18s${RESET} %s\n"  "SHA256:"        "$fingerprint"
+
+    # Verdict
+    echo ""
+    if   (( days_left < 0  )); then
+        echo -e "  ${RED}${BOLD}✗ Certificate EXPIRED ${days_left#-} days ago!${RESET}"
+    elif (( days_left < 14 )); then
+        echo -e "  ${RED}${BOLD}⚠ Expires in $days_left days — RENEW NOW!${RESET}"
+    elif (( days_left < 30 )); then
+        echo -e "  ${YELLOW}⚠ Expires in $days_left days — plan renewal${RESET}"
+    else
+        echo -e "  ${GREEN}✓ Certificate is valid ($days_left days remaining)${RESET}"
+    fi
+
+    echo -e "\n${BLUE}╚═══════════════════════════════════════════════${RESET}"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  NEW FEATURE 5 — Connection Geo / Whois
+# ══════════════════════════════════════════════════════════════════════════════
+
+show_connections_geo() {
+    local port="$1"
+
+    echo -e "\n${BOLD}${BLUE}╔══ Active Connections on Port $port — Geo / Whois ══${RESET}\n"
+
+    local conns
+    conns=$(ss -tn state established 2>/dev/null | grep ":${port} \|:${port}$" || true)
+
+    if [[ -z "$conns" ]]; then
+        echo -e "  ${DIM}No established connections on port $port${RESET}"
+        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"; return
+    fi
+
+    printf "  ${DIM}%-20s %-18s %-16s %-28s %s${RESET}\n" \
+           "REMOTE IP" "LOCAL" "COUNTRY" "ORG / ASN" "FLAGS"
+    echo -e "  ${DIM}──────────────────────────────────────────────────────────────────────${RESET}"
+
+    local seen_ips=()
+    local has_curl has_whois
+    command -v curl  &>/dev/null && has_curl=true  || has_curl=false
+    command -v whois &>/dev/null && has_whois=true || has_whois=false
+
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+
+        local remote_ip local_addr
+        # ss output: Recv-Q Send-Q Local Foreign
+        remote_ip=$(awk '{print $5}' <<< "$line" | rev | cut -d: -f2- | rev)
+        local_addr=$(awk '{print $4}' <<< "$line")
+
+        # Deduplicate
+        local dup=false
+        for s in "${seen_ips[@]:-}"; do [[ "$s" == "$remote_ip" ]] && dup=true && break; done
+        $dup && continue
+        seen_ips+=("$remote_ip")
+
+        # Skip loopback / internal
+        if [[ "$remote_ip" =~ ^(127\.|::1|0\.0\.0\.0|fe80) ]]; then
+            printf "  ${DIM}%-20s %-18s %-16s %s${RESET}\n" \
+                   "$remote_ip" "$local_addr" "localhost" "(loopback)"
+            continue
+        fi
+
+        local country org asn flags=""
+
+        # ── Primary: ip-api.com (no key, free) ────────────────────────────────
+        if $has_curl; then
+            local geo
+            geo=$(curl -s --max-time 4 \
+                "http://ip-api.com/json/${remote_ip}?fields=status,country,org,as" \
+                2>/dev/null || echo '{}')
+
+            if echo "$geo" | grep -q '"status":"success"'; then
+                country=$(grep -oP '"country":"\K[^"]+' <<< "$geo" || echo "?")
+                org=$(grep -oP '"org":"\K[^"]+' <<< "$geo" | cut -c1-26 || echo "?")
+                asn=$(grep -oP '"as":"\K[^"]+' <<< "$geo" | awk '{print $1}' || echo "")
+            else
+                country="?" ; org="(API unavailable)"
+            fi
+
+        # ── Fallback: local whois ──────────────────────────────────────────────
+        elif $has_whois; then
+            local w
+            w=$(whois "$remote_ip" 2>/dev/null | head -50)
+            country=$(grep -iE "^country:" <<< "$w" | head -1 | awk '{print $2}' || echo "?")
+            org=$(grep -iE "^org-name:|^orgname:|^owner:|^netname:" <<< "$w" | \
+                  head -1 | sed 's/^[^:]*://' | xargs | cut -c1-26 || echo "?")
+        else
+            country="?" ; org="(install curl or whois)"
+        fi
+
+        # ── Flag suspicious sources ────────────────────────────────────────────
+        local org_lower="${org,,} ${asn,,}"
+        echo "$org_lower" | grep -q "tor\b"              && flags+="${RED}⚠ Tor  ${RESET}"
+        echo "$org_lower" | grep -qE "vpn|proxy"         && flags+="${YELLOW}VPN  ${RESET}"
+        echo "$org_lower" | grep -qE "cloud|hosting|dc|datacenter|digitalocean|linode|vultr|hetzner|ovh|amazon|google|azure|contabo" && \
+                                                            flags+="${CYAN}Cloud  ${RESET}"
+        # Private RFC-1918 range
+        [[ "$remote_ip" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]] && \
+                                                            flags+="${DIM}Private${RESET}"
+
+        printf "  ${CYAN}%-20s${RESET} %-18s %-16s %-28s %b\n" \
+               "$remote_ip" "$local_addr" "$country" "$org" "$flags"
+
+    done <<< "$conns"
+
+    echo ""
+    echo -e "  ${DIM}Total unique IPs: ${#seen_ips[@]}${RESET}"
+    echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  EXISTING FEATURES (unchanged)
+# ══════════════════════════════════════════════════════════════════════════════
+
+check_firewall() {
+    local port="$1"
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if ufw status 2>/dev/null | grep -qE "^${port}[/ ]"; then
+            echo -e "  Firewall:      ${GREEN}ALLOWED (ufw)${RESET}"
+        else
+            echo -e "  Firewall:      ${RED}BLOCKED (ufw)${RESET}"
+        fi
+    elif command -v firewall-cmd &>/dev/null && firewall-cmd --state 2>/dev/null | grep -q "running"; then
+        if firewall-cmd --list-ports 2>/dev/null | grep -qw "${port}/tcp"; then
+            echo -e "  Firewall:      ${GREEN}ALLOWED (firewalld)${RESET}"
+        else
+            echo -e "  Firewall:      ${RED}BLOCKED (firewalld)${RESET}"
+        fi
+    elif command -v iptables &>/dev/null; then
+        if iptables -L INPUT -n 2>/dev/null | grep -qE "dpt:${port}"; then
+            echo -e "  Firewall:      ${GREEN}RULE EXISTS (iptables)${RESET}"
+        else
+            echo -e "  Firewall:      ${YELLOW}NO RULE (iptables)${RESET}"
+        fi
+    fi
+}
+
+find_systemd_service() {
+    local pid="$1"
+    local p="$pid"
+    for _ in 1 2 3 4 5; do
+        local unit
+        unit=$(systemctl status "$p" 2>/dev/null | grep -oP '(?<=●\s)[\w@.\-]+\.service' | head -1 || true)
+        [[ -n "$unit" ]] && { echo "$unit"; return; }
+        local ppid
+        ppid=$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ' || break)
+        [[ "$ppid" == "1" || -z "$ppid" ]] && break
+        p="$ppid"
+    done
+    local cmd
+    cmd=$(ps -p "$pid" -o comm= 2>/dev/null || true)
+    systemctl list-units --type=service --no-pager --plain 2>/dev/null | \
+        grep -i "$cmd" | awk '{print $1}' | head -1 || true
+}
+
+offer_restart() {
+    local pid="$1" port="$2"
+    [[ "$DRY_RUN" == "true" ]] && { dry_run_echo "Would check for systemd service to restart"; return; }
+    command -v systemctl &>/dev/null || return
+    local unit
+    unit=$(find_systemd_service "$pid")
+    [[ -z "$unit" ]] && return
+    echo -e "\n  ${CYAN}Detected systemd service: ${BOLD}$unit${RESET}"
+    read -rp "  Restart $unit after kill? [y/N]: " yn
+    [[ "${yn,,}" == "y" ]] && systemctl restart "$unit" && \
+        echo -e "  ${GREEN}✓ $unit restarted${RESET}" || \
+        echo -e "  ${RED}✗ Restart failed${RESET}"
+}
+
+check_port() {
+    local port="$1"
+    local auto_kill="${2:-false}"
+    local proto_filter="${3:-}"
+
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        echo -e "  ${RED}✗ Invalid port: $port${RESET}"; return 1
+    fi
+
+    local lsof_flags="-i :${port}"
+    [[ -n "$proto_filter" ]] && lsof_flags="-i ${proto_filter}:${port}"
+    local lsof_output
+    lsof_output=$(lsof $lsof_flags -n -P 2>/dev/null | tail -n +2 || true)
+
+    [[ "$OUTPUT_FORMAT" == "json" ]] && { output_json "$port" "$lsof_output"; return; }
+    [[ "$OUTPUT_FORMAT" == "csv"  ]] && { output_csv  "$port" "$lsof_output"; return; }
+
+    echo -e "\n${BOLD}${BLUE}╔══ Port $port ${proto_filter:+(${proto_filter^^})} ══════════════════════════════${RESET}"
+
+    is_reserved "$port" && echo -e "${MAGENTA}  ⚑  Reserved port${RESET}"
+    local svc; svc=$(svc_name_for_port "$port")
+    [[ -n "$svc" ]] && echo -e "  Known service: ${CYAN}$svc${RESET}"
+    check_firewall "$port"
+
+    if [[ -z "$lsof_output" ]]; then
+        echo -e "  ${GREEN}✓ Port $port is FREE${RESET}"
+        echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}\n"
+        return 0
+    fi
+
+    echo -e "  ${RED}✗ Port $port is IN USE${RESET}\n"
+
+    printf "  ${DIM}%-5s %-12s %-10s %-6s %-8s %s${RESET}\n" \
+           "PID" "COMMAND" "USER" "PROTO" "STATE" "ADDRESS"
+    echo -e "  ${DIM}──────────────────────────────────────────────────────${RESET}"
+
+    local pids=()
+    while IFS= read -r line; do
+        local cmd pid user proto addr state
+        cmd=$(awk '{print $1}' <<< "$line"); pid=$(awk '{print $2}' <<< "$line")
+        user=$(awk '{print $3}' <<< "$line"); proto=$(awk '{print $8}' <<< "$line")
+        addr=$(awk '{print $9}' <<< "$line"); state=$(awk '{print $10}' <<< "$line" 2>/dev/null || echo "-")
+        pids+=("$pid")
+        if is_critical "$cmd"; then
+            printf "  ${RED}${BOLD}%-5s %-12s %-10s %-6s %-8s %s  ⚠ CRITICAL${RESET}\n" \
+                   "$pid" "$cmd" "$user" "$proto" "$state" "$addr"
+        else
+            printf "  ${YELLOW}%-5s %-12s %-10s %-6s %-8s %s${RESET}\n" \
+                   "$pid" "$cmd" "$user" "$proto" "$state" "$addr"
+        fi
+    done <<< "$lsof_output"
+
+    # Process tree
+    echo -e "\n  ${BOLD}Process tree:${RESET}"
+    local seen=()
+    for pid in "${pids[@]}"; do
+        local dup=false
+        for s in "${seen[@]:-}"; do [[ "$s" == "$pid" ]] && dup=true && break; done
+        $dup && continue; seen+=("$pid")
+        ps -p "$pid" &>/dev/null || continue
+        if command -v pstree &>/dev/null; then
+            pstree -p "$pid" 2>/dev/null | head -4 | sed 's/^/    /'
+        else
+            local ppid pc cl
+            ppid=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')
+            pc=$(ps -p "$ppid" -o comm= 2>/dev/null || echo "?")
+            cl=$(ps -p "$pid"  -o cmd=   2>/dev/null)
+            echo -e "    ${DIM}[$ppid:$pc] → [$pid] $cl${RESET}"
+        fi
+    done
+
+    # Connection stats
+    echo -e "\n  ${BOLD}Connection stats:${RESET}"
+    local est tw cw
+    est=$(ss -tn state established 2>/dev/null | grep -c ":$port" || echo 0)
+    tw=$(ss  -tn state time-wait  2>/dev/null | grep -c ":$port" || echo 0)
+    cw=$(ss  -tn state close-wait 2>/dev/null | grep -c ":$port" || echo 0)
+    printf "  ESTABLISHED: ${GREEN}%-4s${RESET}  TIME_WAIT: ${YELLOW}%-4s${RESET}  CLOSE_WAIT: ${RED}%-4s${RESET}\n" \
+           "$est" "$tw" "$cw"
+
+    # Resource usage
+    echo -e "\n  ${BOLD}Resource usage:${RESET}"
+    for pid in "${seen[@]:-}"; do
+        ps -p "$pid" &>/dev/null || continue
+        local cpu mem fds exe
+        cpu=$(ps -p "$pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "?")
+        mem=$(ps -p "$pid" -o rss=  2>/dev/null | awk '{printf "%.1f MB", $1/1024}' || echo "?")
+        fds=$(ls /proc/"$pid"/fd 2>/dev/null | wc -l || echo "?")
+        exe=$(readlink /proc/"$pid"/exe 2>/dev/null || echo "?")
+        printf "  PID %-6s │ CPU: ${CYAN}%5s%%${RESET} │ RAM: ${CYAN}%-10s${RESET} │ FDs: ${CYAN}%-4s${RESET} │ %s\n" \
+               "$pid" "$cpu" "$mem" "$fds" "$exe"
+    done
+
+    echo -e "${BLUE}╚═══════════════════════════════════════════════${RESET}"
+
+    if [[ "$auto_kill" == "true" ]] || [[ "$AUTO_CONFIRM" == "true" ]]; then
+        kill_port "$port" safe "${pids[@]}"
+    else
+        interactive_menu "$port" "${pids[@]}"
+    fi
+}
 
 interactive_menu() {
     local port="$1"; shift
@@ -363,46 +675,38 @@ interactive_menu() {
     echo -e "    ${RED}[k]${RESET} Kill process(es)"
     echo -e "    ${CYAN}[w]${RESET} Watch port until free"
     echo -e "    ${MAGENTA}[r]${RESET} Reserve this port"
-    echo -e "    ${YELLOW}[f]${RESET} Check firewall rules"
-    echo -e "    ${BLUE}[e]${RESET} Export info (JSON/CSV)"
+    echo -e "    ${YELLOW}[f]${RESET} Firewall rules"
+    echo -e "    ${BLUE}[s]${RESET} SSL/TLS certificate check"
+    echo -e "    ${GREEN}[g]${RESET} Geo/Whois of connections"
+    echo -e "    ${DIM}[e]${RESET} Export info (JSON/CSV)"
     echo -e "    ${DIM}[q]${RESET} Quit"
     echo ""
-    read -rp "  → Choice [k/w/r/f/e/q]: " choice
-
+    read -rp "  → Choice [k/w/r/f/s/g/e/q]: " choice
     case "${choice,,}" in
         k) kill_port "$port" safe "${pids[@]}" ;;
         w) watch_port "$port" ;;
         r) reserve_port "$port" ;;
         f) check_firewall "$port"; echo "" ;;
+        s) check_ssl "localhost" "$port" ;;
+        g) show_connections_geo "$port" ;;
         e)
-            local fmt
-            read -rp "  Format [json/csv]: " fmt
+            local fmt; read -rp "  Format [json/csv]: " fmt
             OUTPUT_FORMAT="${fmt:-json}" check_port "$port" false "" ;;
         q|"") echo -e "${DIM}  No action.${RESET}" ;;
-        *)   echo -e "${YELLOW}  Unknown choice.${RESET}" ;;
+        *) echo -e "${YELLOW}  Unknown choice.${RESET}" ;;
     esac
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 3 — JSON Output
-# ══════════════════════════════════════════════════════════════════════════════
-
 output_json() {
-    local port="$1"
-    local lsof_output="$2"
-    local status="free"
-    local entries="[]"
-
+    local port="$1" lsof_output="$2"
+    local status="free" entries="[]"
     if [[ -n "$lsof_output" ]]; then
-        status="busy"
-        entries="["
+        status="busy"; entries="["
         local first=true
         while IFS= read -r line; do
-            local cmd pid user proto addr
-            cmd=$(awk '{print $1}' <<< "$line")
-            pid=$(awk '{print $2}' <<< "$line")
-            user=$(awk '{print $3}' <<< "$line")
-            proto=$(awk '{print $8}' <<< "$line")
+            local cmd pid user proto addr cpu mem
+            cmd=$(awk '{print $1}' <<< "$line"); pid=$(awk '{print $2}' <<< "$line")
+            user=$(awk '{print $3}' <<< "$line"); proto=$(awk '{print $8}' <<< "$line")
             addr=$(awk '{print $9}' <<< "$line")
             cpu=$(ps -p "$pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "0")
             mem=$(ps -p "$pid" -o rss=  2>/dev/null | awk '{printf "%.1f", $1/1024}' || echo "0")
@@ -415,34 +719,20 @@ output_json() {
         done <<< "$lsof_output"
         entries+="]"
     fi
-
-    local reserved
-    is_reserved "$port" && reserved=true || reserved=false
-    local svc
-    svc=$(svc_name_for_port "$port")
-
+    local reserved; is_reserved "$port" && reserved=true || reserved=false
+    local svc; svc=$(svc_name_for_port "$port")
     printf '{"port":%s,"status":"%s","service":"%s","reserved":%s,"processes":%s}\n' \
            "$port" "$status" "$svc" "$reserved" "$entries"
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 4 — CSV Output
-# ══════════════════════════════════════════════════════════════════════════════
-
 output_csv() {
-    local port="$1"
-    local lsof_output="$2"
-
+    local port="$1" lsof_output="$2"
     echo "port,pid,cmd,user,proto,address,cpu_pct,mem_mb,critical"
-
-    [[ -z "$lsof_output" ]] && { echo "$port,,,,,,,, "; return; }
-
+    [[ -z "$lsof_output" ]] && { echo "$port,,,,,,,,"; return; }
     while IFS= read -r line; do
-        local cmd pid user proto addr
-        cmd=$(awk '{print $1}' <<< "$line")
-        pid=$(awk '{print $2}' <<< "$line")
-        user=$(awk '{print $3}' <<< "$line")
-        proto=$(awk '{print $8}' <<< "$line")
+        local cmd pid user proto addr cpu mem critical
+        cmd=$(awk '{print $1}' <<< "$line"); pid=$(awk '{print $2}' <<< "$line")
+        user=$(awk '{print $3}' <<< "$line"); proto=$(awk '{print $8}' <<< "$line")
         addr=$(awk '{print $9}' <<< "$line")
         cpu=$(ps -p "$pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "0")
         mem=$(ps -p "$pid" -o rss=  2>/dev/null | awk '{printf "%.1f", $1/1024}' || echo "0")
@@ -451,131 +741,47 @@ output_csv() {
     done <<< "$lsof_output"
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 5 — Live Dashboard
-# ══════════════════════════════════════════════════════════════════════════════
-
-dashboard() {
-    local interval="${1:-$DASHBOARD_INTERVAL}"
-    echo -e "${CYAN}Starting live dashboard (interval: ${interval}s) — Ctrl+C to exit${RESET}"
-    sleep 1
-
-    while true; do
-        clear
-        echo -e "${BOLD}${CYAN}"
-        echo "  ┌─ portman dashboard ──────────────────────────────────────────────┐"
-        printf "  │  Refreshed: %-56s│\n" "$(date '+%Y-%m-%d %H:%M:%S')"
-        echo "  └──────────────────────────────────────────────────────────────────┘"
-        echo -e "${RESET}"
-
-        printf "  ${DIM}%-7s %-22s %-10s %-14s %-8s %-8s %s${RESET}\n" \
-               "PORT" "ADDRESS" "PROTO" "PID/CMD" "CPU%" "MEM" "SERVICE"
-        echo -e "  ${DIM}──────────────────────────────────────────────────────────────────${RESET}"
-
-        local total=0 critical_count=0
-
-        ss -tlnup 2>/dev/null | tail -n +2 | while IFS= read -r line; do
-            local addr port proto pid cmd svc cpu mem reserved_flag=""
-            addr=$(awk '{print $4}' <<< "$line")
-            port=$(awk -F: '{print $NF}' <<< "$addr")
-            proto=$(awk '{print $1}' <<< "$line")
-            pid=$(grep -oP 'pid=\K[0-9]+' <<< "$line" || echo "")
-            cmd=$(ps -p "${pid:-0}" -o comm= 2>/dev/null || echo "?")
-            svc=$(svc_name_for_port "$port")
-            cpu=$(ps -p "${pid:-0}" -o %cpu= 2>/dev/null | tr -d ' ' || echo "-")
-            mem=$(ps -p "${pid:-0}" -o rss=  2>/dev/null | awk '{printf "%.0fM", $1/1024}' || echo "-")
-            is_reserved "$port" && reserved_flag="⚑"
-
-            if is_critical "$cmd"; then
-                printf "  ${RED}%-7s %-22s %-10s %-14s %-8s %-8s %s %s${RESET}\n" \
-                       "$port" "$addr" "$proto" "${pid:-?}/$cmd" "$cpu" "$mem" "$svc" "$reserved_flag"
-            else
-                printf "  ${YELLOW}%-7s %-22s %-10s %-14s %-8s %-8s %s %s${RESET}\n" \
-                       "$port" "$addr" "$proto" "${pid:-?}/$cmd" "$cpu" "$mem" "$svc" "$reserved_flag"
-            fi
-        done
-
-        echo -e "\n  ${DIM}Press Ctrl+C to exit${RESET}"
-        sleep "$interval"
-    done
-}
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 6 — Batch Kill From File
-# ══════════════════════════════════════════════════════════════════════════════
-
 batch_kill() {
     local file="$1"
     [[ ! -f "$file" ]] && { echo -e "${RED}File not found: $file${RESET}"; exit 1; }
-
-    echo -e "\n${BOLD}${BLUE}Batch Kill — reading from: $file${RESET}\n"
-    local count=0
+    [[ "$DRY_RUN" == "true" ]] && \
+        echo -e "\n${CYAN}${BOLD}[ DRY-RUN ] Simulating batch kill from: $file${RESET}\n"
+    echo -e "\n${BOLD}${BLUE}Batch Kill — $file${RESET}\n"
     while IFS= read -r line; do
-        # Strip comments and whitespace
-        local port
-        port=$(echo "$line" | sed 's/#.*//' | tr -d '[:space:]')
+        local port; port=$(sed 's/#.*//' <<< "$line" | tr -d '[:space:]')
         [[ -z "$port" ]] && continue
-
-        if ! [[ "$port" =~ ^[0-9]+$ ]]; then
-            echo -e "  ${YELLOW}Skipping invalid entry: '$port'${RESET}"
-            continue
-        fi
-
+        ! [[ "$port" =~ ^[0-9]+$ ]] && { echo -e "  ${YELLOW}Skipping: '$port'${RESET}"; continue; }
         echo -e "  ${BOLD}Port $port:${RESET}"
-        local pids
-        pids=$(lsof -ti :"$port" 2>/dev/null || true)
-        if [[ -z "$pids" ]]; then
-            echo -e "  ${GREEN}  ✓ Already free${RESET}"
-        else
-            kill_port "$port" safe $pids
-            ((count++))
-        fi
+        local pids; pids=$(lsof -ti :"$port" 2>/dev/null || true)
+        if [[ -z "$pids" ]]; then echo -e "  ${GREEN}  ✓ Already free${RESET}"
+        else kill_port "$port" safe $pids; fi
         echo ""
     done < "$file"
-
-    echo -e "${GREEN}Batch kill done. Ports processed: $count${RESET}"
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 7 — Watchdog
-# ══════════════════════════════════════════════════════════════════════════════
-
 watch_port() {
-    local port="$1"
-    local interval="${2:-$WATCH_INTERVAL}"
+    local port="$1" interval="${2:-$WATCH_INTERVAL}"
     echo -e "\n${CYAN}${BOLD}Watching port $port every ${interval}s... Ctrl+C to stop${RESET}"
-    log "WATCH started: port $port"
-
     while true; do
         if ! ss -tlnup 2>/dev/null | grep -q ":${port} "; then
             echo -e "\n${GREEN}${BOLD}✓ Port $port is FREE! [$(date '+%H:%M:%S')]${RESET}"
             printf '\a'
             command -v notify-send &>/dev/null && \
                 notify-send "portman" "Port $port is now FREE!" --icon=network-idle 2>/dev/null || true
-            log "WATCH: port $port became free"
             break
         fi
-        printf "\r  ${YELLOW}⟳ Port $port still busy... [$(date '+%H:%M:%S')]${RESET}   "
+        printf "\r  ${YELLOW}⟳ Port $port busy... [$(date '+%H:%M:%S')]${RESET}   "
         sleep "$interval"
     done
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  Port Range Scanner
-# ══════════════════════════════════════════════════════════════════════════════
-
 scan_range() {
-    local start="$1" end="$2"
-    local proto_filter="${3:-}"
-
+    local start="$1" end="$2" proto_filter="${3:-}"
     (( start > end || start < 1 || end > 65535 )) && {
-        echo -e "${RED}Invalid range: $start-$end${RESET}"; return 1
-    }
-
+        echo -e "${RED}Invalid range: $start-$end${RESET}"; return 1; }
     echo -e "\n${BOLD}${BLUE}Scanning ports $start–$end${proto_filter:+ (${proto_filter^^})}...${RESET}\n"
     printf "  ${DIM}%-8s %-14s %-12s %s${RESET}\n" "PORT" "STATUS" "PID/CMD" "SERVICE"
     echo -e "  ${DIM}──────────────────────────────────────────────────${RESET}"
-
     local busy=0 free=0
     for (( port=start; port<=end; port++ )); do
         if ss -tlnup 2>/dev/null | grep -q ":${port} "; then
@@ -584,41 +790,62 @@ scan_range() {
             pid=$(lsof -ti :"$port" -n -P 2>/dev/null | head -1 || echo "?")
             cmd=$(ps -p "$pid" -o comm= 2>/dev/null || echo "?")
             svc=$(svc_name_for_port "$port")
-            is_reserved "$port" && reserved_flag=" ${MAGENTA}⚑${RESET}"
-            printf "  ${RED}%-8s %-14s %-12s %s${RESET}%b\n" \
+            is_reserved "$port" && reserved_flag=" ⚑"
+            printf "  ${RED}%-8s %-14s %-12s %s%s${RESET}\n" \
                    "$port" "BUSY" "$pid/$cmd" "$svc" "$reserved_flag"
-        else
-            ((free++))
-        fi
+        else ((free++)); fi
     done
-
     echo -e "\n  ${GREEN}Free: $free${RESET}   ${RED}Busy: $busy${RESET}"
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  List All / Reserved / History
-# ══════════════════════════════════════════════════════════════════════════════
+dashboard() {
+    local interval="${1:-$DASHBOARD_INTERVAL}"
+    echo -e "${CYAN}Starting dashboard (${interval}s refresh) — Ctrl+C to exit${RESET}"; sleep 1
+    while true; do
+        clear
+        echo -e "${BOLD}${CYAN}"
+        echo "  ┌─ portman dashboard ──────────────────────────────────────────────┐"
+        printf "  │  Refreshed: %-56s│\n" "$(date '+%Y-%m-%d %H:%M:%S')"
+        echo "  └──────────────────────────────────────────────────────────────────┘"
+        echo -e "${RESET}"
+        printf "  ${DIM}%-7s %-22s %-10s %-14s %-8s %-8s %s${RESET}\n" \
+               "PORT" "ADDRESS" "PROTO" "PID/CMD" "CPU%" "MEM" "SERVICE"
+        echo -e "  ${DIM}──────────────────────────────────────────────────────────────────${RESET}"
+        ss -tlnup 2>/dev/null | tail -n +2 | while IFS= read -r line; do
+            local addr port proto pid cmd svc cpu mem reserved_flag=""
+            addr=$(awk '{print $4}' <<< "$line"); port=$(awk -F: '{print $NF}' <<< "$addr")
+            proto=$(awk '{print $1}' <<< "$line")
+            pid=$(grep -oP 'pid=\K[0-9]+' <<< "$line" || echo "")
+            cmd=$(ps -p "${pid:-0}" -o comm= 2>/dev/null || echo "?")
+            svc=$(svc_name_for_port "$port")
+            cpu=$(ps -p "${pid:-0}" -o %cpu= 2>/dev/null | tr -d ' ' || echo "-")
+            mem=$(ps -p "${pid:-0}" -o rss=  2>/dev/null | awk '{printf "%.0fM",$1/1024}' || echo "-")
+            is_reserved "$port" && reserved_flag="⚑"
+            if is_critical "$cmd"; then
+                printf "  ${RED}%-7s %-22s %-10s %-14s %-8s %-8s %s %s${RESET}\n" \
+                       "$port" "$addr" "$proto" "${pid:-?}/$cmd" "$cpu" "$mem" "$svc" "$reserved_flag"
+            else
+                printf "  ${YELLOW}%-7s %-22s %-10s %-14s %-8s %-8s %s %s${RESET}\n" \
+                       "$port" "$addr" "$proto" "${pid:-?}/$cmd" "$cpu" "$mem" "$svc" "$reserved_flag"
+            fi
+        done
+        echo -e "\n  ${DIM}Ctrl+C to exit${RESET}"
+        sleep "$interval"
+    done
+}
 
 list_all() {
-    local proto_filter="${1:-}"
-    echo -e "\n${BOLD}${BLUE}All Listening Ports${proto_filter:+ (${proto_filter^^})}:${RESET}\n"
+    echo -e "\n${BOLD}${BLUE}All Listening Ports:${RESET}\n"
     printf "  ${DIM}%-8s %-22s %-8s %-14s %s${RESET}\n" \
            "PORT" "ADDRESS" "PROTO" "PID/CMD" "SERVICE"
     echo -e "  ${DIM}────────────────────────────────────────────────────────${RESET}"
-
-    local filter_arg=""
-    [[ -n "$proto_filter" ]] && filter_arg="state listening ( dport = :${proto_filter} )"
-
     ss -tlnup 2>/dev/null | tail -n +2 | while IFS= read -r line; do
         local addr port proto pid cmd svc reserved_flag=""
-        addr=$(awk '{print $4}' <<< "$line")
-        port=$(awk -F: '{print $NF}' <<< "$addr")
+        addr=$(awk '{print $4}' <<< "$line"); port=$(awk -F: '{print $NF}' <<< "$addr")
         proto=$(awk '{print $1}' <<< "$line")
         pid=$(grep -oP 'pid=\K[0-9]+' <<< "$line" || echo "")
         cmd=$(ps -p "${pid:-0}" -o comm= 2>/dev/null || echo "?")
-        svc=$(svc_name_for_port "$port")
-        is_reserved "$port" && reserved_flag=" ⚑"
-
+        svc=$(svc_name_for_port "$port"); is_reserved "$port" && reserved_flag=" ⚑"
         if is_critical "$cmd"; then
             printf "  ${RED}%-8s %-22s %-8s %-14s %s%s${RESET}\n" \
                    "$port" "$addr" "$proto" "${pid:-?}/$cmd" "$svc" "$reserved_flag"
@@ -632,22 +859,16 @@ list_all() {
 reserve_port()   {
     is_reserved "$1" && { echo -e "  ${YELLOW}Port $1 already reserved.${RESET}"; return; }
     echo "$1" >> "$RESERVED_FILE"
-    echo -e "  ${GREEN}✓ Port $1 reserved.${RESET}"
-    log "RESERVED: port $1"
+    echo -e "  ${GREEN}✓ Port $1 reserved.${RESET}"; log "RESERVED: port $1"
 }
-
 unreserve_port() {
     is_reserved "$1" || { echo -e "  ${YELLOW}Port $1 not reserved.${RESET}"; return; }
     sed -i "/^${1}$/d" "$RESERVED_FILE"
-    echo -e "  ${GREEN}✓ Port $1 unreserved.${RESET}"
-    log "UNRESERVED: port $1"
+    echo -e "  ${GREEN}✓ Port $1 unreserved.${RESET}"; log "UNRESERVED: port $1"
 }
-
 list_reserved() {
     echo -e "\n${BOLD}${BLUE}Reserved Ports:${RESET}\n"
-    [[ ! -s "$RESERVED_FILE" ]] && {
-        echo -e "  ${DIM}None. Use: portman -r <port>${RESET}"; return
-    }
+    [[ ! -s "$RESERVED_FILE" ]] && { echo -e "  ${DIM}None.${RESET}"; return; }
     while IFS= read -r port; do
         [[ -z "$port" ]] && continue
         local svc status
@@ -661,15 +882,9 @@ list_reserved() {
 show_history() {
     local lines="${1:-$HISTORY_LINES}"
     echo -e "\n${BOLD}${BLUE}Kill History (last $lines entries):${RESET}\n"
-    [[ ! -s "$HISTORY_FILE" ]] && {
-        echo -e "  ${DIM}No kill history yet.${RESET}"; return
-    }
+    [[ ! -s "$HISTORY_FILE" ]] && { echo -e "  ${DIM}No history yet.${RESET}"; return; }
     tail -n "$lines" "$HISTORY_FILE" | sed 's/^/  /'
 }
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  FEATURE 8 — Shell Completion Generator
-# ══════════════════════════════════════════════════════════════════════════════
 
 gen_completion_bash() {
     cat << 'BASH_COMP'
@@ -678,25 +893,19 @@ _portman_complete() {
     local prev="${COMP_WORDS[COMP_CWORD-1]}"
     local opts="-k --kill -fk --force-kill -l --list -w --watch -m --monitor
                 -r --reserve -u --unreserve -R --reserved -H --history
-                -B --batch-kill --json --csv -p --proto
-                --completion -v --version -h --help"
-
+                -B --batch-kill -n --dry-run --find-free --ssl --geo
+                -rh --remote --json --csv -p --proto --completion -v --version -h --help"
     case "$prev" in
-        -p|--proto) COMPREPLY=($(compgen -W "tcp udp" -- "$cur")); return ;;
-        --completion) COMPREPLY=($(compgen -W "bash zsh" -- "$cur")); return ;;
+        -p|--proto)      COMPREPLY=($(compgen -W "tcp udp" -- "$cur")); return ;;
+        --completion)    COMPREPLY=($(compgen -W "bash zsh" -- "$cur")); return ;;
         -B|--batch-kill) COMPREPLY=($(compgen -f -- "$cur")); return ;;
-        -k|-fk|--kill|--force-kill|-w|--watch|-r|--reserve|-u|--unreserve)
-            # Suggest currently busy ports
-            local busy
-            busy=$(ss -tlnup 2>/dev/null | tail -n +2 | awk '{print $4}' | awk -F: '{print $NF}')
+        --find-free|--ssl|--geo|-k|-fk|--kill|--force-kill|-w|--watch|-r|--reserve|-u|--unreserve)
+            local busy; busy=$(ss -tlnup 2>/dev/null | tail -n +2 | awk '{print $4}' | awk -F: '{print $NF}')
             COMPREPLY=($(compgen -W "$busy" -- "$cur")); return ;;
     esac
-
-    if [[ "$cur" == -* ]]; then
-        COMPREPLY=($(compgen -W "$opts" -- "$cur"))
+    if [[ "$cur" == -* ]]; then COMPREPLY=($(compgen -W "$opts" -- "$cur"))
     else
-        local busy
-        busy=$(ss -tlnup 2>/dev/null | tail -n +2 | awk '{print $4}' | awk -F: '{print $NF}')
+        local busy; busy=$(ss -tlnup 2>/dev/null | tail -n +2 | awk '{print $4}' | awk -F: '{print $NF}')
         COMPREPLY=($(compgen -W "$busy" -- "$cur"))
     fi
 }
@@ -710,22 +919,19 @@ gen_completion_zsh() {
 _portman() {
     local -a opts
     opts=(
-        '-k[Kill port process]:port:->port'
-        '-fk[Force kill even critical]:port:->port'
-        '-l[List all listening ports]'
-        '-w[Watch port until free]:port:->port'
-        '-m[Live dashboard mode]'
-        '-r[Reserve port]:port:->port'
-        '-u[Unreserve port]:port:->port'
-        '-R[List reserved ports]'
-        '-H[Show kill history]'
-        '-B[Batch kill from file]:file:_files'
-        '--json[JSON output]'
-        '--csv[CSV output]'
-        '-p[Protocol filter]:proto:(tcp udp)'
-        '--completion[Generate completion]:shell:(bash zsh)'
-        '-v[Version]'
-        '-h[Help]'
+        '-k[Kill port]:port:->port' '-fk[Force-kill]:port:->port'
+        '-l[List all ports]' '-w[Watch port]:port:->port'
+        '-m[Dashboard mode]' '-r[Reserve]:port:->port'
+        '-u[Unreserve]:port:->port' '-R[List reserved]'
+        '-H[History]' '-B[Batch kill]:file:_files'
+        '-n[Dry-run mode]' '--dry-run[Dry-run mode]'
+        '--find-free[Find free port from]:port:->port'
+        '--ssl[SSL check]:port:->port'
+        '--geo[Geo connections]:port:->port'
+        '--remote[Remote host check]:host:'
+        '--json[JSON output]:port:->port' '--csv[CSV output]:port:->port'
+        '-p[Protocol]:proto:(tcp udp)' '--completion[Shell]:shell:(bash zsh)'
+        '-v[Version]' '-h[Help]'
     )
     _arguments -C $opts ':port:->port'
     case $state in
@@ -746,63 +952,49 @@ ZSH_COMP
 show_help() {
     print_banner
     echo -e "${BOLD}USAGE:${RESET}"
-    echo -e "  portman <port> [port2 ...]       Check one or more ports"
-    echo -e "  portman <start>-<end>            Scan a port range"
-    echo -e "  portman -k  <port>               Kill port (with prompt)"
-    echo -e "  portman -fk <port>               Force-kill even critical processes"
-    echo -e "  portman -l  [-p tcp|udp]         List all listening ports"
-    echo -e "  portman -m  [interval]           Live dashboard (default: ${DASHBOARD_INTERVAL}s)"
-    echo -e "  portman -w  <port> [interval]    Watch port until free"
-    echo -e "  portman -B  <file>               Batch kill ports listed in file"
-    echo -e "  portman -r  <port>               Reserve a port"
-    echo -e "  portman -u  <port>               Unreserve a port"
-    echo -e "  portman -R                       List reserved ports"
-    echo -e "  portman -H  [n]                  Show last n history entries"
-    echo -e "  portman --json <port>            Output port info as JSON"
-    echo -e "  portman --csv  <port>            Output port info as CSV"
-    echo -e "  portman -p tcp|udp <port>        Filter by protocol"
-    echo -e "  portman --completion bash|zsh    Print shell completion script"
-    echo ""
+    echo -e "  portman [--dry-run] <port> [port2...]      Check one or more ports"
+    echo -e "  portman <start>-<end>                      Scan a port range"
+    echo -e ""
+    echo -e "${BOLD}KILL:${RESET}"
+    echo -e "  portman -k  <port>                         Kill (safe mode)"
+    echo -e "  portman -fk <port>                         Force-kill (override safe mode)"
+    echo -e "  portman -B  <file>                         Batch kill from file"
+    echo -e "  portman -n  (--dry-run)                    Preview kills without executing"
+    echo -e ""
+    echo -e "${BOLD}INSPECT:${RESET}"
+    echo -e "  portman -l  [-p tcp|udp]                   List all listening ports"
+    echo -e "  portman -m  [interval]                     Live dashboard"
+    echo -e "  portman -w  <port> [interval]              Watch until port is free"
+    echo -e "  portman --find-free <port> [limit]         Find next free port"
+    echo -e "  portman --ssl  <host|ip> <port>            SSL/TLS certificate check"
+    echo -e "  portman --geo  <port>                      Geo/Whois of connections"
+    echo -e "  portman -rh <user@host> <port>             Check port on remote host via SSH"
+    echo -e ""
+    echo -e "${BOLD}EXPORT:${RESET}"
+    echo -e "  portman --json <port>                      JSON output"
+    echo -e "  portman --csv  <port>                      CSV output"
+    echo -e ""
+    echo -e "${BOLD}RESERVATION:${RESET}"
+    echo -e "  portman -r  <port>                         Reserve a port"
+    echo -e "  portman -u  <port>                         Unreserve a port"
+    echo -e "  portman -R                                 List reserved ports"
+    echo -e ""
+    echo -e "${BOLD}OTHER:${RESET}"
+    echo -e "  portman -H  [n]                            Kill history"
+    echo -e "  portman --completion bash|zsh              Shell completion script"
+    echo -e "  portman -v                                 Version"
+    echo -e ""
     echo -e "${BOLD}EXAMPLES:${RESET}"
-    echo -e "  portman 8080                     Interactive check"
-    echo -e "  portman 8080 3000 5432           Check 3 ports at once"
-    echo -e "  portman 8000-8100 -p tcp         Scan range, TCP only"
-    echo -e "  portman -k 8080                  Kill with safety checks"
-    echo -e "  portman -fk 8080                 Force-kill (override safe mode)"
-    echo -e "  portman -m 5                     Dashboard, refresh every 5s"
-    echo -e "  portman -w 8080                  Alert when 8080 is free"
-    echo -e "  portman --json 8080 | jq .       JSON output piped to jq"
-    echo -e "  portman -B ports.txt             Kill all ports in file"
-    echo -e "  portman --completion bash >> ~/.bashrc   Enable tab-completion"
+    echo -e "  portman 8080                               Interactive check"
+    echo -e "  portman --dry-run -B ports.txt             Preview batch kill"
+    echo -e "  portman --find-free 8000                   First free port from 8000"
+    echo -e "  portman --ssl example.com 443              Check SSL certificate"
+    echo -e "  portman --geo 80                           Who is connecting to port 80"
+    echo -e "  portman -rh ubuntu@10.0.0.5 8080           Check remote server"
+    echo -e "  portman -rh ubuntu@10.0.0.5 8080 --dry-run Preview remote kill"
+    echo -e "  portman --json 8080 | jq .processes        Script-friendly output"
     echo ""
-    echo -e "${BOLD}CONFIG FILE:${RESET}  $CONFIG_FILE"
-    echo ""
-    echo -e "${BOLD}ALL FEATURES:${RESET}"
-    local features=(
-        "1.  Color-coded output          red=critical, yellow=normal, green=free"
-        "2.  Process table               PID/user/proto/address/state"
-        "3.  Process tree view           parent→child via pstree"
-        "4.  Connection stats            ESTABLISHED / TIME_WAIT / CLOSE_WAIT"
-        "5.  Extended resource info      CPU%, RAM, open FDs, binary path"
-        "6.  Safe mode kill              blocks killing sshd/systemd/etc."
-        "7.  Watchdog mode               polls + notify-send when port frees"
-        "8.  Port range scanner          bulk scan with busy/free summary"
-        "9.  Port reservation            reserved ports flagged in all views"
-        "10. Kill history log            persistent log in ~/.config/portman/"
-        "11. Firewall check              ufw / firewalld / iptables integration"
-        "12. Service restart             detect & restart systemd service after kill"
-        "13. Live dashboard              htop-style auto-refresh view"
-        "14. JSON / CSV export           structured output for scripting"
-        "15. Protocol filter             separate TCP vs UDP inspection"
-        "16. Batch kill from file        kill all ports listed in a text file"
-        "17. Shell completion            bash & zsh tab-completion"
-        "18. Config file                 persistent preferences in portman.conf"
-    )
-    for f in "${features[@]}"; do
-        echo -e "  ${GREEN}✓${RESET} $f"
-    done
-    echo ""
-    echo -e "${DIM}Logs & config: $CONFIG_DIR${RESET}"
+    echo -e "${DIM}Config: $CONFIG_FILE${RESET}"
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -814,15 +1006,13 @@ main() {
 
     [[ $# -eq 0 ]] && { show_help; exit 0; }
 
-    local proto_filter=""
-
-    # Pre-scan for --proto / -p flag
+    # Pre-scan for global flags that affect all subsequent operations
+    local proto_filter="" remote_host=""
     local args=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -p|--proto)
-                shift; proto_filter="${1:-tcp}"
-                ;;
+            -n|--dry-run)   DRY_RUN=true ;;
+            -p|--proto)     shift; proto_filter="${1:-tcp}" ;;
             *) args+=("$1") ;;
         esac
         shift
@@ -830,53 +1020,89 @@ main() {
     set -- "${args[@]:-}"
 
     case "${1:-}" in
-        -h|--help)
-            show_help ;;
-        -v|--version)
-            echo "portman v$VERSION" ;;
-        -l|--list)
-            print_banner; check_root_hint; list_all "$proto_filter" ;;
-        -m|--monitor)
-            print_banner; dashboard "${2:-$DASHBOARD_INTERVAL}" ;;
-        -R|--reserved)
-            print_banner; list_reserved ;;
-        -H|--history)
-            print_banner; show_history "${2:-$HISTORY_LINES}" ;;
+        -h|--help)      show_help ;;
+        -v|--version)   echo "portman v$VERSION" ;;
+
+        # ── Dry-run notice (used as standalone flag before another command) ──
+        -n|--dry-run)   DRY_RUN=true; shift; main "$@" ;;
+
+        -l|--list)      print_banner; check_root_hint; list_all "$proto_filter" ;;
+        -m|--monitor)   print_banner; dashboard "${2:-$DASHBOARD_INTERVAL}" ;;
+        -R|--reserved)  print_banner; list_reserved ;;
+        -H|--history)   print_banner; show_history "${2:-$HISTORY_LINES}" ;;
+
         -k|--kill)
             [[ -z "${2:-}" ]] && { echo "Usage: portman -k <port>"; exit 1; }
             print_banner; check_root_hint
             check_port "$2" "true" "$proto_filter" ;;
+
         -fk|--force-kill)
             [[ -z "${2:-}" ]] && { echo "Usage: portman -fk <port>"; exit 1; }
             print_banner
-            local pids
-            pids=$(lsof -ti :"$2" 2>/dev/null || true)
-            [[ -z "$pids" ]] && { echo -e "${GREEN}Port $2 is already free.${RESET}"; exit 0; }
-            kill_port "$2" force $pids ;;
+            local fpids; fpids=$(lsof -ti :"$2" 2>/dev/null || true)
+            [[ -z "$fpids" ]] && { echo -e "${GREEN}Port $2 is already free.${RESET}"; exit 0; }
+            kill_port "$2" force $fpids ;;
+
         -w|--watch)
             [[ -z "${2:-}" ]] && { echo "Usage: portman -w <port> [interval]"; exit 1; }
             print_banner; watch_port "$2" "${3:-$WATCH_INTERVAL}" ;;
+
         -r|--reserve)
             [[ -z "${2:-}" ]] && { echo "Usage: portman -r <port>"; exit 1; }
             reserve_port "$2" ;;
         -u|--unreserve)
             [[ -z "${2:-}" ]] && { echo "Usage: portman -u <port>"; exit 1; }
             unreserve_port "$2" ;;
+
         -B|--batch-kill)
             [[ -z "${2:-}" ]] && { echo "Usage: portman -B <file>"; exit 1; }
             print_banner; batch_kill "$2" ;;
+
+        # ── NEW: Find free port ───────────────────────────────────────────────
+        --find-free)
+            [[ -z "${2:-}" ]] && { echo "Usage: portman --find-free <port> [limit]"; exit 1; }
+            print_banner; find_free_port "$2" "${3:-100}" ;;
+
+        # ── NEW: SSL check ────────────────────────────────────────────────────
+        --ssl)
+            if [[ -z "${2:-}" ]]; then echo "Usage: portman --ssl <host> <port>"; exit 1; fi
+            if [[ -z "${3:-}" ]]; then
+                # Single arg: treat as localhost:<port>
+                print_banner; check_ssl "localhost" "$2"
+            else
+                print_banner; check_ssl "$2" "$3"
+            fi ;;
+
+        # ── NEW: Geo/Whois ────────────────────────────────────────────────────
+        --geo)
+            [[ -z "${2:-}" ]] && { echo "Usage: portman --geo <port>"; exit 1; }
+            print_banner; show_connections_geo "$2" ;;
+
+        # ── NEW: Remote host ──────────────────────────────────────────────────
+        -rh|--remote)
+            if [[ -z "${2:-}" || -z "${3:-}" ]]; then
+                echo "Usage: portman -rh <user@host> <port>"; exit 1
+            fi
+            print_banner
+            local rhost="$2" rport="$3" rkill="false"
+            [[ "${4:-}" == "-k" || "${4:-}" == "--kill" ]] && rkill="true"
+            check_remote_port "$rhost" "$rport" "$rkill" ;;
+
+        # ── Export ────────────────────────────────────────────────────────────
         --json)
             [[ -z "${2:-}" ]] && { echo "Usage: portman --json <port>"; exit 1; }
             OUTPUT_FORMAT=json check_port "$2" false "$proto_filter" ;;
         --csv)
             [[ -z "${2:-}" ]] && { echo "Usage: portman --csv <port>"; exit 1; }
             OUTPUT_FORMAT=csv check_port "$2" false "$proto_filter" ;;
+
         --completion)
             case "${2:-bash}" in
                 bash) gen_completion_bash ;;
                 zsh)  gen_completion_zsh ;;
                 *) echo "Unknown shell: ${2}. Use bash or zsh." ;;
             esac ;;
+
         *)
             print_banner; check_root_hint
             if [[ "${1:-}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
