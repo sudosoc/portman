@@ -1,0 +1,8 @@
+# portman batch kill example file
+# Each line = one port number
+# Lines starting with # are ignored
+
+8080   # dev HTTP server
+3000   # Node/React dev
+5000   # Flask/FastAPI
+4000   # custom app
